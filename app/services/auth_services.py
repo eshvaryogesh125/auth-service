@@ -30,6 +30,17 @@ class AuthService:
     async def revoke_all_sessions(db:AsyncSession, user_id: str | uuid.UUID) -> None:
         user_uuid = uuid.UUID(str(user_id))
 
+        # Kill still-valid access tokens too: blacklist every live session id (sid)
+        # for the lifetime of an access token, otherwise they survive up to 15 min.
+        live = await db.execute(
+            select(RefreshToken.family_id)
+            .where(RefreshToken.user_id == user_uuid, RefreshToken.revoked_at.is_(None))
+            .distinct()
+        )
+        sid_ttl = settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        for family_id in live.scalars().all():
+            await BlacklistTokenService.add(str(family_id), sid_ttl, namespace="sid")
+
         await db.execute(
             update(RefreshToken)
             .where(RefreshToken.user_id == user_uuid, RefreshToken.revoked_at.is_(None))
@@ -123,28 +134,44 @@ class AuthService:
         if not family or family.status == "compromised":
             raise InvalidTokenError()
 
-        if token_row.revoked_at is not None:
-            await db.execute(
-                update(TokenFamily)
-                .where(TokenFamily.family_id == token_row.family_id)
-                .values(status="compromised")
-            )
-            await db.execute(
-                update(RefreshToken)
-                .where(
-                    RefreshToken.family_id == token_row.family_id,
-                    RefreshToken.revoked_at.is_(None),
-                )
-                .values(revoked_at=func.now())
-            )
-            await db.commit()
-            logger.warning("refresh_token_reuse_detected", extra={"family_id": str(token_row.family_id)})
-            raise TokenReuseDetectedError()
+        GRACE_SECONDS = 5
+        now = datetime.now(timezone.utc)
 
-        if token_row.expires_at < datetime.now(timezone.utc):
+        # explicitly revoked (logout / revoke / family already compromised)
+        if token_row.revoked_at is not None:
+            raise InvalidTokenError()
+
+        if token_row.expires_at < now:
             raise TokenExpiredError()
 
-        token_row.revoked_at = func.now()
+        # atomic claim: exactly one concurrent request wins
+        claimed = await db.execute(
+            update(RefreshToken)
+            .where(RefreshToken.id == token_row.id, RefreshToken.used_at.is_(None))
+            .values(used_at=now)
+            .returning(RefreshToken.id)
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.scalar_one_or_none() is None:
+            # already used: allow only inside the grace window (concurrent tab)
+            await db.refresh(token_row, ["used_at"])
+            if token_row.used_at is None or (now - token_row.used_at).total_seconds() > GRACE_SECONDS:
+                await db.execute(
+                    update(TokenFamily)
+                    .where(TokenFamily.family_id == token_row.family_id)
+                    .values(status="compromised")
+                )
+                await db.execute(
+                    update(RefreshToken)
+                    .where(
+                        RefreshToken.family_id == token_row.family_id,
+                        RefreshToken.revoked_at.is_(None),
+                    )
+                    .values(revoked_at=func.now())
+                )
+                await db.commit()
+                logger.warning("refresh_token_reuse_detected", extra={"family_id": str(token_row.family_id)})
+                raise TokenReuseDetectedError()
 
         user_result = await db.execute(
             select(User)
@@ -227,14 +254,14 @@ class AuthService:
         family_id: str,
         device_info: dict,
     ) -> TokenResponse:
-        roles = [ur.role.name for ur in user.roles] if user.roles else []
+        roles = user.roles
         jti = str(uuid4())
         access_token = create_access_token(
             subject=str(user.id),
             tenant_id=str(tenant_id),
             roles=roles,
             jti=jti,
-            sid=family_id,
+            sid=str(family_id),
         )
 
         raw_refresh = secrets.token_hex(32)

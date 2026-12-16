@@ -1,6 +1,6 @@
 import uuid
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select
 from sqlalchemy.orm import selectinload
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -9,19 +9,22 @@ from app.core.redis import SingleUseTokenService
 from app.core.exceptions import (
     EmailAlreadyExistsError,
     InvalidCurrentPasswordError,
+    InvalidRoleError,
     InvalidOrExpiredTokenError,
     TenantNotFoundError,
     UserNotFoundError,
 )
-from app.models import User, Tenant, UserRole
+from app.models import Role, User, Tenant, UserRole
 from app.services.auth_services import AuthService
 from app.services.email_services import EmailService
 from app.core.logging import logger
 from app.core.settings import settings
-from app.tasks.email_tasks import send_password_reset_email
+from app.tasks.email_tasks import send_password_reset_email, send_email_task
 
 EMAIL_VERIFY_TTL_SECONDS = 60 * 60 * 24  # 24h
 PASSWORD_RESET_TTL_SECONDS = 15 * 60  # 15m
+ALLOWED_ROLES = {"admin", "member", "viewer"}
+DEFAULT_ROLE = "member"
 
 class UserService:
 
@@ -32,6 +35,7 @@ class UserService:
         email: str,
         password: str,
         tenant_slug: str,
+        roles_names: list
     ) -> User:
 
         normalized_email = email.strip().lower()
@@ -58,17 +62,19 @@ class UserService:
 
         db.add(user)
         await db.flush()
+        for role in await UserService._ensure_roles(db, tenant.id, roles_names or [DEFAULT_ROLE]):
+            db.add(UserRole(user_id=user.id, role_id=role.id))
 
         token = str(uuid.uuid4())
         await SingleUseTokenService.create("emailverify",str(user.id),token,ttl=EMAIL_VERIFY_TTL_SECONDS)
 
-        await email_service.send(
+        await db.commit()
+        send_email_task.delay(
             to=user.email,
             subject="Verify your Email",
-            body=f"Click to verify: {settings.BASE_URL}/verify?token={token}"
+            body=f"Click to verify: {settings.BASE_URL}/api/v1/auth/email/verify?token={token}",
+            purpose="register"
         )
-
-        await db.commit()
         logger.info("User Registered", extra={"user_id": str(user.id), "tenant": tenant_slug})
         return user
 
@@ -100,6 +106,54 @@ class UserService:
         logger.info("password_changed", extra={"user_id": str(user.id)})
 
     @staticmethod
+    async def _ensure_roles(db: AsyncSession, tenant_id: uuid.UUID, names: list[str]) -> list[Role]:
+        """Validate role names and return Role rows for the tenant, creating missing ones."""
+        names = list(dict.fromkeys(n.strip().lower() for n in names))
+        invalid = [n for n in names if n not in ALLOWED_ROLES]
+        if invalid:
+            raise InvalidRoleError(f"Invalid roles: {', '.join(invalid)}")
+
+        found = await db.execute(select(Role).where(Role.tenant_id == tenant_id, Role.name.in_(names)))
+        by_name = {r.name: r for r in found.scalars().all()}
+        for name in names:
+            if name not in by_name:
+                role = Role(tenant_id=tenant_id, name=name)
+                db.add(role)
+                by_name[name] = role
+        await db.flush()
+        return [by_name[n] for n in names]
+
+    @staticmethod
+    async def assign_roles(
+        db: AsyncSession,
+        user_id: uuid.UUID,
+        role_names: list[str],
+        tenant_id: uuid.UUID | None = None,
+    ) -> User:
+        """Replace a user's roles. If tenant_id is given the user must belong to it."""
+        user = await db.get(User, user_id)
+        if not user or (tenant_id is not None and user.tenant_id != tenant_id):
+            raise UserNotFoundError()
+
+        roles = await UserService._ensure_roles(db, user.tenant_id, role_names)
+        await db.execute(delete(UserRole).where(UserRole.user_id == user.id))
+        for role in roles:
+            db.add(UserRole(user_id=user.id, role_id=role.id))
+        await db.commit()
+        logger.info("roles_assigned", extra={"user_id": str(user.id), "roles": [r.name for r in roles]})
+        return user
+
+    @staticmethod
+    async def send_password_reset(user: User) -> None:
+        token = str(uuid.uuid4())
+        await SingleUseTokenService.create("pwreset", str(user.id), token, ttl=PASSWORD_RESET_TTL_SECONDS)
+        send_password_reset_email.delay(
+            to=user.email,
+            subject="Password Reset Request",
+            body=f"Click to Reset Password: {settings.BASE_URL}/reset-password?token={token}",
+        )
+
+    @staticmethod
     async def request_password_reset(
         db: AsyncSession,
         email_service: EmailService,
@@ -125,14 +179,7 @@ class UserService:
             logger.warning("password_reset_unknown_user", extra={"tenant_slug": tenant_slug, "email": normalized_email})
             return None
 
-        token = str(uuid.uuid4())
-        await SingleUseTokenService.create("pwreset",str(user.id),token,ttl=PASSWORD_RESET_TTL_SECONDS)
-
-        send_password_reset_email.delay(
-            to=user.email,
-            subject="Password Reset Request",
-            body=f"Click to Reset Password: {settings.BASE_URL}/password-reset/confirm?token={token}",
-        )
+        await UserService.send_password_reset(user)
         logger.info("request_password_reset", extra={"user_id": str(user.id)})
         return user
 

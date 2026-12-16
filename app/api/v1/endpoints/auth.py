@@ -24,7 +24,7 @@ from app.schemas import (
     UserRegisterResponse,
 )
 from app.services.auth_services import AuthService
-from app.services.email_services import get_email_service
+from app.services.email_services import EmailService, get_email_service
 from app.services.user_services import UserService
 
 router = APIRouter()
@@ -35,16 +35,17 @@ async def register(
     body: UserRegisterRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    _: None = Depends(rate_limit(3, 3600, "ip")),
+    email_service: EmailService = Depends(get_email_service),
+    _: None = Depends(rate_limit(10, 3600, "ip")),
 ):
     try:
-        email_service = get_email_service()
         user = await UserService.register(
             db=db,
             email_service = email_service,
             email=body.email,
             password=body.password,
             tenant_slug=body.tenant_slug,
+            roles_names=body.roles
         )
         return UserRegisterResponse(user_id=user.id)
     except TenantNotFoundError as exc:

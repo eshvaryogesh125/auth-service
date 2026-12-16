@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, EmailStr, Field
 class AdminCreateUserRequest(BaseModel):
     email: EmailStr
     password: str = Field(..., min_length=8)
-    tenant_slug: str
+    tenant_slug: str | None = None
     roles: list[str] = ["member"]
 
 

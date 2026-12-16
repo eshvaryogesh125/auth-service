@@ -18,10 +18,20 @@ from app.schemas import (
     PasswordResetConfirmBody,
     PasswordChangeRequest,
 )
-from app.services.email_services import get_email_service
+from app.services.email_services import EmailService, get_email_service
 from app.services.user_services import UserService
 
 router = APIRouter()
+
+
+@router.get("/email/verify", status_code=status.HTTP_200_OK)
+async def verify_email_link(token: str, db: AsyncSession = Depends(get_db)):
+    """Target of the emailed link."""
+    try:
+        await UserService.verify_email(db=db, token=token)
+        return {"message": "Email verified"}
+    except AuthError as exc:
+        raise HTTPException(status_code=400, detail="Invalid or expired token") from exc
 
 
 @router.post("/email/verify",status_code=status.HTTP_200_OK)
@@ -43,11 +53,11 @@ async def verify_email(
 async def password_reset_request(
     body: PasswordResetRequestBody,
     db: AsyncSession = Depends(get_db),
+    email_service: EmailService = Depends(get_email_service),
     _: None = Depends(rate_limit(3, 60 * 60, "pwreset"))
 ):
 
     try:
-        email_service = get_email_service()
         await UserService.request_password_reset(
             db=db,
             email_service=email_service,

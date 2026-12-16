@@ -48,3 +48,17 @@ class InvalidOrExpiredTokenError(AuthError):
 
 class UserNotFoundError(AuthError):
     pass
+
+
+class InvalidRoleError(AuthError):
+    pass
+
+
+class EmailError(Exception):
+    """Base class for email failures."""
+
+class EmailTransientError(EmailError):
+    """Worth retrying: 5xx, 429, timeouts, network errors."""
+
+class EmailPermanentError(EmailError):
+    """Not worth retrying: bad API key (401/403), invalid sender, 4xx."""

@@ -7,6 +7,8 @@ from app.core.database import get_db
 from app.api.v1.deps import get_current_user, get_token_payload
 from app.models import User, RefreshToken
 from app.schemas import SessionResponse
+from app.core.redis import BlacklistTokenService
+from app.core.settings import settings
 
 router = APIRouter()
 
@@ -50,7 +52,7 @@ async def revoke_session(
             RefreshToken.revoked_at.is_(None),
         )
     )
-    token = result.scalar_one_or_none()
+    token = result.scalars().first()
     if not token:
         raise HTTPException(status_code=404, detail="Session not found")
 
@@ -61,5 +63,8 @@ async def revoke_session(
             RefreshToken.user_id == current_user.id,
         )
         .values(revoked_at=func.now())
+    )
+    await BlacklistTokenService.add(
+        str(session_id), settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60, namespace="sid"
     )
     await db.commit()

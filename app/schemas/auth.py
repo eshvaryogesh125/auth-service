@@ -5,6 +5,7 @@ class UserRegisterRequest(BaseModel):
     email: EmailStr
     password: str= Field(..., min_length=8)
     tenant_slug: str
+    roles: list[str] = ["member"]
 
 class UserRegisterResponse(BaseModel):
     user_id: UUID

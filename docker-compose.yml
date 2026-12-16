@@ -2,7 +2,7 @@
 services: 
   web:
     build: .
-    container_name: auth_web_app
+    container_name: web
     ports:
       - "8000:8000"
     volumes:
@@ -27,7 +27,7 @@ services:
 
   worker:
     build: .
-    container_name: auth_celery_worker
+    container_name: worker
     volumes:
       - ./app/:/code/app
     env_file:
@@ -45,7 +45,7 @@ services:
 
   db:
     image: postgres:15-alpine
-    container_name: auth_postgres_db
+    container_name: db
     ports:
       - "5432:5432"
     environment:
@@ -64,7 +64,7 @@ services:
 
   redis:
     image: redis:7-alpine
-    container_name: auth_redis
+    container_name: redis
     ports:
       - "6379:6379"
     volumes:

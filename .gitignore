@@ -20,4 +20,8 @@ Thumbs.db
 
 migrations/
 
+pytest.ini
+cli.py
+tests/
+
 dummy.txt

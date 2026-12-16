@@ -6,6 +6,8 @@ sqlalchemy[asyncio]>=2.0.28
 asyncpg>=0.29.0
 alembic>=1.13.0
 passlib[bcrypt]==1.7.4
+bcrypt==4.0.1
+python-multipart>=0.0.9
 python-jose[cryptography]==3.3.0
 pytest==9.1.1
 python-json-logger==4.1.0
