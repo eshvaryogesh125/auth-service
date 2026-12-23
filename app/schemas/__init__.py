@@ -8,6 +8,7 @@ from app.schemas.auth import (
 )
 from app.schemas.identity import (
     EmailVerifyRequest,
+    EmailVerificationResendRequest,
     MessageResponse,
     PasswordChangeRequest,
     PasswordResetConfirmBody,
@@ -25,6 +26,7 @@ __all__ = [
     "TokenResponse",
     "RefreshTokenRequest",
     "EmailVerifyRequest",
+    "EmailVerificationResendRequest",
     "PasswordResetRequestBody",
     "PasswordResetConfirmBody",
     "PasswordChangeRequest",

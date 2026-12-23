@@ -18,6 +18,7 @@ from app.core.exceptions import (
     EmailNotVerifiedError,
     InvalidCredentialsError,
     InvalidTokenError,
+    PasswordResetRequiredError,
     TokenExpiredError,
     TokenReuseDetectedError,
 )
@@ -46,6 +47,11 @@ class AuthService:
             .where(RefreshToken.user_id == user_uuid, RefreshToken.revoked_at.is_(None))
             .values(revoked_at=func.now())
         )
+        await db.execute(
+            update(User)
+            .where(User.id == user_uuid)
+            .values(revoked_after=datetime.now(timezone.utc).replace(microsecond=0))
+        )
         logger.info("all_sessions_revoked", extra={"user_id": str(user_uuid)})
 
     @staticmethod
@@ -59,17 +65,19 @@ class AuthService:
     ) -> TokenResponse:
 
         normalized_email = email.strip().lower()
-        login_key = f"{tenant_slug}:{normalized_email}"
+        login_key = f"{tenant_slug}:{normalized_email}:{ip_address}"
         allowed = await RateLimitService.check_and_increment("login_fail", login_key, 5, 900)
         if not allowed:
             logger.warning("login_locked", extra={"email": normalized_email, "tenant_slug": tenant_slug, "ip": ip_address})
             raise AccountLockedError("account_locked")
 
+        dummy_hash = "$2b$12$KIXtCnPOLlRnXsOaJCDkAOlQEFTMv9MzBpA1lS1fWqR6YKcE3SiSO"
         tenant_result = await db.execute(
             select(Tenant).where(Tenant.slug == tenant_slug)
         )
         tenant = tenant_result.scalar_one_or_none()
         if not tenant:
+            verify_password(password, dummy_hash)
             raise InvalidCredentialsError()
 
 
@@ -79,8 +87,7 @@ class AuthService:
         )
         user = user_result.scalar_one_or_none()
 
-        dummy_hash = "$2b$12$KIXtCnPOLlRnXsOaJCDkAOlQEFTMv9MzBpA1lS1fWqR6YKcE3SiSO"
-        candidate_hash = user.hashed_password if user else dummy_hash
+        candidate_hash = user.hashed_password if user and user.hashed_password else dummy_hash
         valid = verify_password(password, candidate_hash)
 
         if not user or not valid:
@@ -93,6 +100,8 @@ class AuthService:
             raise EmailNotVerifiedError()
         if not user.is_active:
             raise AccountDeactivatedError()
+        if user.must_reset:
+            raise PasswordResetRequiredError()
 
         family_id = str(uuid4())
 
@@ -205,21 +214,41 @@ class AuthService:
 
         user_uuid = uuid.UUID(str(user_id))
         token_hash = hashlib.sha256(raw_refresh_token.encode()).hexdigest()
-        await db.execute(
-            update(RefreshToken)
+        token_result = await db.execute(
+            select(RefreshToken)
             .where(
                 RefreshToken.user_id == user_uuid,
                 RefreshToken.token_hash == token_hash,
-                RefreshToken.revoked_at.is_(None),
             )
-            .values(revoked_at=func.now())
+            .with_for_update()
         )
+        token_row = token_result.scalar_one_or_none()
+        if token_row is not None:
+            await db.execute(
+                update(RefreshToken)
+                .where(
+                    RefreshToken.user_id == user_uuid,
+                    RefreshToken.family_id == token_row.family_id,
+                    RefreshToken.revoked_at.is_(None),
+                )
+                .values(revoked_at=func.now())
+            )
 
         ttl = int((access_token_exp - datetime.now(timezone.utc)).total_seconds())
         if ttl > 0:
             await BlacklistTokenService.add(access_token_jti, ttl)
-            if access_token_sid:
-                await BlacklistTokenService.add(access_token_sid, ttl, namespace="sid")
+
+        sid_ttl = settings.JWT_ACCESS_TOKEN_EXPIRE_MINUTES * 60
+        session_ids = {
+            sid
+            for sid in (
+                access_token_sid,
+                str(token_row.family_id) if token_row is not None else None,
+            )
+            if sid
+        }
+        for session_id in session_ids:
+            await BlacklistTokenService.add(session_id, sid_ttl, namespace="sid")
 
         await db.commit()
         logger.info("logout", extra={"jti": access_token_jti, "sid": access_token_sid})

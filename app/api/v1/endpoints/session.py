@@ -23,6 +23,7 @@ async def list_sessions(
         select(RefreshToken).where(
             RefreshToken.user_id == current_user.id,
             RefreshToken.revoked_at.is_(None),
+            RefreshToken.used_at.is_(None),
         )
     )
     tokens = result.scalars().all()

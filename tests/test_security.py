@@ -1,6 +1,7 @@
 import asyncio
 import pytest
 from types import SimpleNamespace
+from uuid import uuid4
 from fastapi.testclient import TestClient
 from jose import jwt
 from datetime import timedelta
@@ -19,9 +20,13 @@ from app.core.security import create_access_token, hash_password, verify_passwor
 from app.core.settings import settings
 from app.api.v1.deps import get_client_ip
 from app.core.redis import RateLimitService
+from app.core.database import get_db
+from app.api.v1.endpoints.admin import get_user_sessions
+from app.api.v1.endpoints.session import list_sessions
 from app.main import app
 from app.schemas import TokenResponse
 from app.services.auth_services import AuthService
+from app.services.user_services import UserService
 
 def test_valid_token():
     token = create_access_token(
@@ -132,3 +137,70 @@ def test_login_accepts_oauth2_form_data(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()["access_token"] == "abc"
+
+
+def test_public_registration_does_not_pass_client_roles(monkeypatch):
+    captured = {}
+
+    async def fake_check(prefix, identifier, limit, window):
+        return True
+
+    async def fake_register(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(id=uuid4())
+
+    monkeypatch.setattr(RateLimitService, "check_and_increment", staticmethod(fake_check))
+    monkeypatch.setattr(UserService, "register", staticmethod(fake_register))
+    app.dependency_overrides[get_db] = lambda: None
+    try:
+        response = TestClient(app).post(
+            "/api/v1/auth/register",
+            json={
+                "email": "user@example.com",
+                "password": "Pass123!",
+                "tenant_slug": "acme",
+                "roles": ["admin"],
+            },
+        )
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+    assert response.status_code == 201
+    assert "roles_names" not in captured
+
+
+def test_session_queries_exclude_rotated_refresh_tokens():
+    class EmptyResult:
+        def scalars(self):
+            return self
+
+        def all(self):
+            return []
+
+    class CapturingDB:
+        async def execute(self, statement):
+            self.statement = statement
+            return EmptyResult()
+
+        async def get(self, model, user_id):
+            return SimpleNamespace(id=user_id, tenant_id=tenant_id)
+
+    tenant_id, user_id = uuid4(), uuid4()
+    db = CapturingDB()
+    asyncio.run(
+        list_sessions(
+            db=db,
+            current_user=SimpleNamespace(id=user_id),
+            payload={},
+        )
+    )
+    assert "refresh_tokens.used_at IS NULL" in str(db.statement)
+
+    asyncio.run(
+        get_user_sessions(
+            user_id=user_id,
+            db=db,
+            admin=SimpleNamespace(tenant_id=tenant_id),
+        )
+    )
+    assert "refresh_tokens.used_at IS NULL" in str(db.statement)

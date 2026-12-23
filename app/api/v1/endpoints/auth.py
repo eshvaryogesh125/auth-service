@@ -12,6 +12,7 @@ from app.core.exceptions import (
     EmailNotVerifiedError,
     InvalidCredentialsError,
     InvalidTokenError,
+    PasswordResetRequiredError,
     TenantNotFoundError,
     TokenReuseDetectedError,
 )
@@ -24,7 +25,6 @@ from app.schemas import (
     UserRegisterResponse,
 )
 from app.services.auth_services import AuthService
-from app.services.email_services import EmailService, get_email_service
 from app.services.user_services import UserService
 
 router = APIRouter()
@@ -35,17 +35,14 @@ async def register(
     body: UserRegisterRequest,
     request: Request,
     db: AsyncSession = Depends(get_db),
-    email_service: EmailService = Depends(get_email_service),
     _: None = Depends(rate_limit(10, 3600, "ip")),
 ):
     try:
         user = await UserService.register(
             db=db,
-            email_service = email_service,
             email=body.email,
             password=body.password,
             tenant_slug=body.tenant_slug,
-            roles_names=body.roles
         )
         return UserRegisterResponse(user_id=user.id)
     except TenantNotFoundError as exc:
@@ -97,6 +94,8 @@ async def login(
         raise HTTPException(status_code=403, detail="Email not verified") from exc
     except AccountDeactivatedError as exc:
         raise HTTPException(status_code=403, detail="Account deactivated") from exc
+    except PasswordResetRequiredError as exc:
+        raise HTTPException(status_code=403, detail="Password reset required") from exc
     except AccountLockedError as exc:
         raise HTTPException(status_code=429, detail="Too many failed login attempts") from exc
     except AuthError as exc:
@@ -112,6 +111,16 @@ async def refresh_token(
         return await AuthService.refresh(db=db, raw_refresh_token=body.refresh_token)
     except (TokenReuseDetectedError, InvalidTokenError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+
+@router.get("/token/introspect")
+async def introspect_token(current_user: User = Depends(get_current_user)):
+    return {
+        "active": True,
+        "sub": str(current_user.id),
+        "tenant_id": str(current_user.tenant_id),
+        "roles": current_user.roles,
+    }
 
 
 @router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)

@@ -1,7 +1,7 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1.deps import require_role
@@ -9,12 +9,13 @@ from app.core.database import get_db
 from app.core.exceptions import (
     EmailAlreadyExistsError,
     InvalidRoleError,
+    LastActiveAdminError,
+    PasswordPolicyError,
     UserNotFoundError,
 )
-from app.models import RefreshToken, Tenant, User
+from app.models import RefreshToken, Role, Tenant, User, UserRole
 from app.schemas import AdminAssignRolesRequest, AdminCreateUserRequest
 from app.services.auth_services import AuthService
-from app.services.email_services import EmailService, get_email_service
 from app.services.user_services import UserService
 
 router = APIRouter()
@@ -28,11 +29,46 @@ async def _tenant_user(db: AsyncSession, user_id: UUID, admin: User) -> User:
     return user
 
 
+async def _lock_tenant(db: AsyncSession, tenant_id: UUID) -> None:
+    await db.execute(
+        select(Tenant.id).where(Tenant.id == tenant_id).with_for_update()
+    )
+
+
+async def _active_admin_count(db: AsyncSession, tenant_id: UUID) -> int:
+    result = await db.execute(
+        select(func.count(User.id))
+        .select_from(User)
+        .join(UserRole, UserRole.user_id == User.id)
+        .join(Role, Role.id == UserRole.role_id)
+        .where(
+            User.tenant_id == tenant_id,
+            User.is_active.is_(True),
+            Role.name == "admin",
+        )
+    )
+    return result.scalar_one()
+
+
+async def _user_has_admin_role(
+    db: AsyncSession, user_id: UUID, tenant_id: UUID
+) -> bool:
+    result = await db.execute(
+        select(Role.id)
+        .join(UserRole, UserRole.role_id == Role.id)
+        .where(
+            UserRole.user_id == user_id,
+            Role.tenant_id == tenant_id,
+            Role.name == "admin",
+        )
+    )
+    return result.scalar_one_or_none() is not None
+
+
 @router.post("/users", status_code=status.HTTP_201_CREATED)
 async def create_user(
     body: AdminCreateUserRequest,
     db: AsyncSession = Depends(get_db),
-    email_service: EmailService = Depends(get_email_service),
     admin: User = Depends(require_role("admin")),
 ):
     tenant = await db.get(Tenant, admin.tenant_id)
@@ -41,16 +77,16 @@ async def create_user(
     try:
         user = await UserService.register(
             db=db,
-            email_service=email_service,
             email=body.email,
             password=body.password,
             tenant_slug=tenant.slug,
             roles_names=body.roles
         )
-        await UserService.assign_roles(db, user.id, body.roles, tenant_id=admin.tenant_id)
     except EmailAlreadyExistsError as exc:
         raise HTTPException(status_code=409, detail="Email already registered") from exc
     except InvalidRoleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PasswordPolicyError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {"user_id": str(user.id), "roles": body.roles}
 
@@ -61,7 +97,16 @@ async def deactivate_user(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(require_role("admin")),
 ):
+    await _lock_tenant(db, admin.tenant_id)
     user = await _tenant_user(db, user_id, admin)
+    if user.id == admin.id:
+        raise HTTPException(status_code=409, detail="Admins cannot deactivate themselves")
+    if (
+        user.is_active
+        and await _user_has_admin_role(db, user.id, admin.tenant_id)
+        and await _active_admin_count(db, admin.tenant_id) <= 1
+    ):
+        raise HTTPException(status_code=409, detail="Cannot deactivate the last active admin")
     user.is_active = False
     await AuthService.revoke_all_sessions(db=db, user_id=user.id)
     await db.commit()
@@ -87,10 +132,11 @@ async def force_password_reset(
     admin: User = Depends(require_role("admin")),
 ):
     user = await _tenant_user(db, user_id, admin)
+    user.must_reset = True
     await AuthService.revoke_all_sessions(db=db, user_id=user.id)
     await db.commit()
     await UserService.send_password_reset(user)
-    return {"message": "Sessions revoked, password reset email sent"}
+    return {"message": "Password reset required; email delivery was attempted"}
 
 
 @router.get("/users/{user_id}/sessions")
@@ -104,6 +150,7 @@ async def get_user_sessions(
         select(RefreshToken).where(
             RefreshToken.user_id == user.id,
             RefreshToken.revoked_at.is_(None),
+            RefreshToken.used_at.is_(None),
         )
     )
     return [
@@ -119,10 +166,25 @@ async def assign_roles(
     db: AsyncSession = Depends(get_db),
     admin: User = Depends(require_role("admin")),
 ):
+    await _lock_tenant(db, admin.tenant_id)
+    user = await _tenant_user(db, user_id, admin)
+    requested_roles = {role.strip().lower() for role in body.roles}
+    if user.id == admin.id and "admin" not in requested_roles:
+        raise HTTPException(status_code=409, detail="Admins cannot remove their own admin role")
+    if (
+        user.is_active
+        and "admin" not in requested_roles
+        and await _user_has_admin_role(db, user.id, admin.tenant_id)
+        and await _active_admin_count(db, admin.tenant_id) <= 1
+    ):
+        raise HTTPException(status_code=409, detail="Cannot remove the last active admin")
+
     try:
         await UserService.assign_roles(
             db=db, user_id=user_id, role_names=body.roles, tenant_id=admin.tenant_id
         )
+    except LastActiveAdminError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except UserNotFoundError as exc:
         raise HTTPException(status_code=404, detail="User not found") from exc
     except InvalidRoleError as exc:

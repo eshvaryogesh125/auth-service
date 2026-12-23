@@ -4,6 +4,7 @@ from abc import ABC, abstractmethod
 
 from app.core.settings import settings
 from app.core.logging import logger
+from app.core.exceptions import EmailPermanentError, EmailTransientError
 
 
 class EmailService(ABC):
@@ -28,15 +29,28 @@ class SendGridEmailService(EmailService):
             "Content-Type": "application/json",
         }
 
-        async with httpx.AsyncClient() as client:
-            response = await client.post(self.API_URL, json=payload, headers=headers)
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.post(self.API_URL, json=payload, headers=headers)
+        except httpx.RequestError as exc:
+            raise EmailTransientError("Email provider request failed") from exc
 
-        if response.status_code >= 400:
-            logger.info(
+        if response.status_code == 429 or response.status_code >= 500:
+            logger.warning(
                 "email_send_failed",
-                extra={"to": to, "status": response.status_code, "body": response.text},
+                extra={"status": response.status_code},
             )
-            raise RuntimeError(f"SendGrid send failed: {response.status_code}")
+            raise EmailTransientError(
+                f"SendGrid send failed: {response.status_code}"
+            )
+        if response.status_code >= 400:
+            logger.error(
+                "email_send_failed",
+                extra={"status": response.status_code},
+            )
+            raise EmailPermanentError(
+                f"SendGrid send failed: {response.status_code}"
+            )
 
         logger.info("email_sent", extra={"provider": "sendgrid", "to": to, "subject": subject})
 

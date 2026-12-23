@@ -26,6 +26,18 @@ class AccountLockedError(AuthError):
     pass
 
 
+class PasswordResetRequiredError(AuthError):
+    pass
+
+
+class PasswordPolicyError(AuthError):
+    pass
+
+
+class LastActiveAdminError(AuthError):
+    pass
+
+
 class InvalidTokenError(AuthError):
     pass
 

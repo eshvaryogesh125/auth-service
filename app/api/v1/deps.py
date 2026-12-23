@@ -1,15 +1,15 @@
+from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import Depends, HTTPException, status, Request
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
+from jose import JWTError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload 
 
-from app.core.settings import settings
 from app.core.database import get_db
-from app.core.security import decode_access_token, ALGORITHM
+from app.core.security import decode_access_token
 from app.core.redis import BlacklistTokenService, RateLimitService
 from app.models.user import User, UserRole
 
@@ -72,6 +72,19 @@ async def get_current_user(
             detail = "Account is not active"
         )
 
+    if str(user.tenant_id) != payload.get("tenant_id"):
+        raise credentials_exception
+
+    if user.revoked_after is not None:
+        issued_at = payload.get("iat")
+        if not isinstance(issued_at, (int, float)) or isinstance(issued_at, bool):
+            raise credentials_exception
+        revoked_after = user.revoked_after
+        if revoked_after.tzinfo is None:
+            revoked_after = revoked_after.replace(tzinfo=timezone.utc)
+        if datetime.fromtimestamp(issued_at, tz=timezone.utc) < revoked_after:
+            raise credentials_exception
+
     return user
 
 def require_role(role: str):
@@ -122,7 +135,6 @@ async def get_token_payload(request: Request) -> dict:
     
     token = auth_header.split(" ")[1]
     try:
-        payload = jwt.decode(token, settings.JWT_PUBLIC_KEY, algorithms=[ALGORITHM])
-        return payload
+        return decode_access_token(token)
     except JWTError:
         raise credentials_exception

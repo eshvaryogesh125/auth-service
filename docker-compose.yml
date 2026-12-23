@@ -15,10 +15,11 @@ services:
       - ENV=development
       - DB_HOST=db
       - REDIS_URL=redis://redis:6379/0
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
     command: |
       sh -c "
       alembic upgrade head &&
-      uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+      uvicorn app.main:app --host 0.0.0.0 --port 8000 --proxy-headers --forwarded-allow-ips '$$FORWARDED_ALLOW_IPS' --reload"
     depends_on:
       db:
         condition: service_healthy # waits for the db to pass health checks

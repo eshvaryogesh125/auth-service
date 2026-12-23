@@ -80,7 +80,15 @@ class SingleUseTokenService:
 
         await client.set(key, user_id, ex=ttl)
 
-        logger.info("created token", extra={"key":key, "user_id":user_id, "ttl":ttl})
+        logger.info(
+            "created token", extra={"prefix": prefix, "user_id": user_id, "ttl": ttl}
+        )
+
+    @staticmethod
+    async def get(prefix: str, token: str) -> str | None:
+        client = otp_client()
+        key = SingleUseTokenService._get_key(prefix, token)
+        return await client.get(key)
 
     @staticmethod
     async def consume(prefix:str, token:str) -> str | None:

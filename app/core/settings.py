@@ -26,6 +26,9 @@ class Settings(BaseSettings):
 
     JWT_ACCESS_TOKEN_EXPIRE_MINUTES: int = 15
     REFRESH_TOKEN_EXPIRE_DAYS : int = 30
+    JWT_ISSUER: str = "auth-service"
+    JWT_AUDIENCE: str = "auth-service"
+    JWT_KEY_ID: str = "default"
     JWT_PRIVATE_KEY_B64: str
     JWT_PUBLIC_KEY_B64: str
     @computed_field

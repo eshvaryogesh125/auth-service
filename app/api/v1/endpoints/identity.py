@@ -7,18 +7,15 @@ from app.core.exceptions import (
     AuthError,
     InvalidCurrentPasswordError,
     InvalidOrExpiredTokenError,
-    TenantNotFoundError,
-    UserNotFoundError,
 )
-from app.core.logging import logger
 from app.models import User
 from app.schemas import (
     EmailVerifyRequest,
+    EmailVerificationResendRequest,
     PasswordResetRequestBody,
     PasswordResetConfirmBody,
     PasswordChangeRequest,
 )
-from app.services.email_services import EmailService, get_email_service
 from app.services.user_services import UserService
 
 router = APIRouter()
@@ -49,23 +46,29 @@ async def verify_email(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.post("/email/verification/resend", status_code=status.HTTP_200_OK)
+async def resend_verification_email(
+    body: EmailVerificationResendRequest,
+    db: AsyncSession = Depends(get_db),
+    _: None = Depends(rate_limit(3, 60 * 60, "verifyresend")),
+):
+    await UserService.resend_verification(
+        db=db, email=body.email, tenant_slug=body.tenant_slug
+    )
+    return {"message": "If the account needs verification, an email will be sent"}
+
+
 @router.post("/password-reset/request",status_code=status.HTTP_200_OK)
 async def password_reset_request(
     body: PasswordResetRequestBody,
     db: AsyncSession = Depends(get_db),
-    email_service: EmailService = Depends(get_email_service),
     _: None = Depends(rate_limit(3, 60 * 60, "pwreset"))
 ):
-
-    try:
-        await UserService.request_password_reset(
-            db=db,
-            email_service=email_service,
-            email=body.email,
-            tenant_slug=body.tenant_slug,
-        )
-    except Exception:
-        logger.exception("password_reset_request_failed")
+    await UserService.request_password_reset(
+        db=db,
+        email=body.email,
+        tenant_slug=body.tenant_slug,
+    )
 
     return {"message": "Reset email sent"}
 

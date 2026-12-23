@@ -3,13 +3,12 @@ from pydantic import BaseModel, EmailStr, Field
 
 class UserRegisterRequest(BaseModel):
     email: EmailStr
-    password: str= Field(..., min_length=8)
+    password: str = Field(..., min_length=8, max_length=72)
     tenant_slug: str
-    roles: list[str] = ["member"]
 
 class UserRegisterResponse(BaseModel):
     user_id: UUID
-    message: str = "Verification email sent"
+    message: str = "Account created. Request a verification email again if needed."
 
 class LoginRequest(BaseModel):
     email: EmailStr
